@@ -47,7 +47,10 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from config_store import load_config, update_config
+from data_center_window import DataCenterWindow
 from extraction import extract_all_banks
+from results_export import save_extraction_results
+from storage import save_results as save_to_database
 from report_scanner import (
     clear_temp_folder,
     get_bank_image_folders,
@@ -86,6 +89,7 @@ class App(tk.Tk):
 
         self._build_widgets()
         self._restore_last_paths()
+        self._refresh_gvision_status()
 
         # Каждые 100 мс проверяем, не появились ли новые строки лога
         # от фонового потока, и если да — добавляем их в окно.
@@ -109,6 +113,21 @@ class App(tk.Tk):
         ttk.Button(
             root_frame, text="Обзор...", command=self._choose_root_folder
         ).pack(side="left", padx=(0, 10), pady=8)
+
+        # --- Блок настройки ключа Google Cloud Vision ---
+        # Хранится только ПУТЬ к json-файлу сервисного аккаунта (в
+        # app_config.json), не сам ключ — секрет остаётся в отдельном
+        # файле, который выбирает пользователь. См. пояснение в
+        # vision_ocr.ensure_credentials_configured().
+        gvision_frame = ttk.LabelFrame(self, text="Ключ доступа к Google Cloud Vision")
+        gvision_frame.pack(fill="x", **padding)
+
+        ttk.Button(
+            gvision_frame, text="Ключ Google Vision...", command=self._choose_google_credentials
+        ).pack(side="left", padx=10, pady=8)
+
+        self.gvision_status_label = ttk.Label(gvision_frame, text="")
+        self.gvision_status_label.pack(side="left", padx=10)
 
         # --- Блок выбора года и месяца ---
         period_frame = ttk.LabelFrame(self, text="Год и месяц для обработки")
@@ -158,6 +177,18 @@ class App(tk.Tk):
         self.extraction_status_label = ttk.Label(step2_frame, text="")
         self.extraction_status_label.pack(side="left", padx=10)
 
+        # --- Данные и отчёты (отдельное окно) ---
+        data_frame = ttk.LabelFrame(self, text="Данные")
+        data_frame.pack(fill="x", **padding)
+
+        ttk.Button(
+            data_frame, text="Открыть «Данные и отчёты»", command=self._open_data_center
+        ).pack(side="left", padx=10, pady=8)
+
+        ttk.Label(
+            data_frame, text="Просмотр накопленной базы, создание Excel/CSV, скачивание готовых отчётов"
+        ).pack(side="left", padx=10)
+
         # --- Окно лога (общее для обоих шагов) ---
         log_frame = ttk.LabelFrame(self, text="Ход выполнения")
         log_frame.pack(fill="both", expand=True, **padding)
@@ -189,6 +220,30 @@ class App(tk.Tk):
         self.root_folder_var.set(folder)
         update_config(last_root_folder=folder)
         self._refresh_years()
+
+    def _choose_google_credentials(self) -> None:
+        """Открывает диалог выбора json-файла сервисного аккаунта Google Cloud."""
+        path = filedialog.askopenfilename(
+            title="Выберите json-файл сервисного аккаунта Google Cloud Vision",
+            filetypes=[("JSON файлы", "*.json"), ("Все файлы", "*.*")],
+        )
+        if not path:
+            return  # пользователь нажал "Отмена"
+
+        update_config(google_credentials_path=path)
+        self._refresh_gvision_status()
+
+    def _refresh_gvision_status(self) -> None:
+        """Обновляет подпись рядом с кнопкой ключа Google Vision по текущему конфигу."""
+        config = load_config()
+        path = config.get("google_credentials_path", "")
+
+        if path and Path(path).exists():
+            self.gvision_status_label.configure(text=f"Настроено: {Path(path).name}")
+        elif path:
+            self.gvision_status_label.configure(text="⚠ Файл ключа не найден по сохранённому пути")
+        else:
+            self.gvision_status_label.configure(text="Не настроено")
 
     def _refresh_years(self) -> None:
         """Сканирует корневую папку и обновляет список доступных годов."""
@@ -234,6 +289,15 @@ class App(tk.Tk):
         self._last_conversion_summary = None
         self.extract_button.configure(state="disabled")
         self.extraction_status_label.configure(text="")
+
+    def _open_data_center(self) -> None:
+        """
+        Открывает окно "Данные и отчёты" — отдельное окно поверх
+        основного, не мешает текущей конвертации/извлечению, если
+        они запущены. Можно открывать в любой момент, база данных
+        не занята никакой блокировкой на время чтения.
+        """
+        DataCenterWindow(self)
 
     # ------------------------------------------------------------------
     # ШАГ 1: конвертация PDF -> PNG
@@ -338,25 +402,46 @@ class App(tk.Tk):
         self.extraction_status_label.configure(text="Извлечение данных...")
 
         bank_image_folders = get_bank_image_folders(self._last_conversion_summary)
+        year = self._last_conversion_summary.year
+        month = self._last_conversion_summary.month
 
         worker = threading.Thread(
             target=self._run_extraction_in_background,
-            args=(bank_image_folders,),
+            args=(bank_image_folders, year, month),
             daemon=True,
         )
         worker.start()
 
-    def _run_extraction_in_background(self, bank_image_folders: dict) -> None:
+    def _run_extraction_in_background(self, bank_image_folders: dict, year: str, month: str) -> None:
         """
-        Выполняется в ФОНОВОМ ПОТОКЕ. Извлекает данные (пока заглушка,
-        см. extraction.py), после чего удаляет временную папку с PNG —
-        она больше не нужна после того, как данные извлечены.
+        Выполняется в ФОНОВОМ ПОТОКЕ. Извлекает данные через Google Vision,
+        СОХРАНЯЕТ результаты в CSV (см. results_export.py) — это единственный
+        способ проверить, что извлеклось, после того как временные картинки
+        будут удалены — а затем удаляет временную папку с PNG.
         """
         try:
             results = extract_all_banks(
                 bank_image_folders,
                 progress_callback=self._log_queue.put,
             )
+
+            # Сохраняем результаты в CSV ДО удаления временных картинок —
+            # если сохранение почему-то упадёт, лучше узнать об этом
+            # раньше и не потерять возможность повторить попытку.
+            try:
+                saved_path = save_extraction_results(results, year, month)
+                self._log_queue.put(f"Результаты сохранены для проверки: {saved_path}")
+            except Exception as e:
+                self._log_queue.put(f"ПРЕДУПРЕЖДЕНИЕ: не удалось сохранить CSV с результатами: {e}")
+
+            # Сохраняем те же данные в накопительную базу — она хранит
+            # ВСЕ банки за ВСЕ месяцы, а не только последний прогон.
+            # Именно отсюда позже будет собираться Excel-отчёт.
+            try:
+                rows = save_to_database(results, year, month, source_engine="google_vision")  # TODO: обновить строку на "claude_opus5_sonnet5", когда подключим Claude API
+                self._log_queue.put(f"Сохранено в накопительную базу: {rows} строк")
+            except Exception as e:
+                self._log_queue.put(f"ПРЕДУПРЕЖДЕНИЕ: не удалось сохранить в базу: {e}")
 
             # Временные картинки больше не нужны — данные уже извлечены.
             self._log_queue.put(
@@ -387,7 +472,7 @@ class App(tk.Tk):
 
         successful = sum(1 for r in results if r.status == "ok")
         self.extraction_status_label.configure(
-            text=f"Готово: {successful} / {len(results)} банков (заглушка)"
+            text=f"Готово: {successful} / {len(results)} банков"
         )
 
         # После завершения Шага 2 сбрасываем состояние — временные

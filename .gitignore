@@ -1,0 +1,44 @@
+# --- Python: скомпилированные файлы и кэш ---
+__pycache__/
+*.pyc
+*.pyo
+
+# --- Виртуальное окружение ---
+venv/
+.venv/
+env/
+
+# --- Сборка в .exe (PyInstaller) ---
+build/
+dist/
+*.spec
+
+# --- Локальные настройки пользователя ---
+# Свой путь к папке отчётов у каждого пользователя разный — не общий код
+app_config.json
+
+# --- Временные PNG-картинки ---
+temp_png/
+
+# --- Локальная база данных (SQLite, до перехода на PostgreSQL) ---
+data/
+
+# --- Накопительные CSV/Excel с результатами ---
+results/
+exports/
+
+# --- API-ключи и секреты ---
+.env
+*.key
+*-service-account*.json
+google-credentials*.json
+
+# --- Файлы IDE и редакторов ---
+.vscode/
+.idea/
+*.swp
+
+# --- Системные файлы ОС ---
+.DS_Store
+Thumbs.db
+desktop.ini
